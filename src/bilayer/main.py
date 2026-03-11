@@ -4,12 +4,14 @@ import pickle
 import os
 
 from torch.utils.checkpoint import checkpoint
+
+# Set memory_limit to max_input in contract.py
 from opt_einsum import contract as einsum
 
 
-# tc.set_default_device('cuda')
+tc.set_default_device('cuda')
 
-ANGLE = 1.08 * np.pi / 180
+ANGLE = 1.00 * np.pi / 180
 
 g_1 = 4 * np.pi * np.sin(ANGLE / 2) * np.array([1 / np.sqrt(3), 1])
 g_2 = 8 * np.pi * np.sin(ANGLE / 2) * np.array([-1 / np.sqrt(3), 0])
@@ -51,23 +53,23 @@ FILLING = 2.0 * K_POINTS.shape[0] * 2
 TOLERANCE = 1e-5
 STEP = 1e-3
 
-N_GAPS = 100
+N_GAPS = 96
 
 DOUBLES_SIZE = 16
 
 # Potential in momentum space
 
 
-def momentumPotential(k_x, k_y, band_p, band_q, spin_p, spin_q):
-    result = np.zeros((1, TOTAL_SIZE, TOTAL_SIZE), dtype=np.cfloat)
+def momentumPotential(kx_p, ky_p, kx_q, ky_q, spin_p, spin_q, band_p, band_q, size):
+    result = np.zeros((size, size), dtype=np.complex64)
 
-    q = np.sqrt(k_x ** 2 + k_y ** 2)
+    q = np.sqrt((kx_p - kx_q) ** 2 + (ky_p - ky_q) ** 2)
 
     result += np.logical_not(q == 0.0).astype(int) * 0.27 * 2 * np.pi * np.nan_to_num(
         np.tanh(162 * q) / q) * (8 * np.sin(ANGLE / 2) ** 2) / np.sqrt(3)
 
-    result += np.logical_and(np.logical_and(band_p == band_q,
-                             spin_p == spin_q), q == 0.0).astype(int) * 0.0062
+    result += np.logical_and(np.logical_and(spin_p != spin_q,
+                             band_p == band_q), q == 0.0).astype(int) * 0.0062
 
     return result
 
@@ -75,7 +77,7 @@ def momentumPotential(k_x, k_y, band_p, band_q, spin_p, spin_q):
 
 
 def getKineticTensor() -> np.ndarray:
-    K = np.zeros((TOTAL_SIZE, TOTAL_SIZE), dtype=np.cfloat)
+    K = np.zeros((TOTAL_SIZE, TOTAL_SIZE), dtype=np.complex64)
 
     for index in range(0, TOTAL_SIZE, 4):
         k_x, k_y = getMomentum(np.array(index))
@@ -88,7 +90,7 @@ def getKineticTensor() -> np.ndarray:
         K[index + 3, index + 3] = 0.763 * q
 
     U = np.zeros((CELLS.shape[0] * K_POINTS.shape[0] * 2 * 2, TOTAL_SIZE -
-                 CELLS.shape[0] * K_POINTS.shape[0] * 2 * 2), dtype=np.cfloat)
+                 CELLS.shape[0] * K_POINTS.shape[0] * 2 * 2), dtype=np.complex64)
 
     for harmonic in range(HARMONICS.shape[0]):
         for index_1 in range(0, CELLS.shape[0] * K_POINTS.shape[0] * 2 * 2, 4):
@@ -99,11 +101,20 @@ def getKineticTensor() -> np.ndarray:
             kx_2, ky_2 = getMomentum(
                 np.array(index_2 + CELLS.shape[0] * K_POINTS.shape[0] * 2 * 2))
 
+            band_1 = np.floor(np.remainder(np.array(index_1), 4) / 2)
+            band_2 = np.floor(np.remainder(
+                np.array(index_2 + CELLS.shape[0] * K_POINTS.shape[0] * 2 * 2), 4) / 2)
+
+            kx_1 *= 2.0 * band_1 - 1.0
+            ky_1 *= 2.0 * band_1 - 1.0
+            kx_2 *= 2.0 * band_2 - 1.0
+            ky_2 *= 2.0 * band_2 - 1.0
+
             # Calculate potential matrix in the new basis
 
-            H_1 = np.zeros((4, 4), dtype=np.cfloat)
-            H_2 = np.zeros((4, 4), dtype=np.cfloat)
-            V = np.zeros((4, 4), dtype=np.cfloat)
+            H_1 = np.zeros((4, 4), dtype=np.complex64)
+            H_2 = np.zeros((4, 4), dtype=np.complex64)
+            V = np.zeros((4, 4), dtype=np.complex64)
 
             A_1 = a_1
             A_2 = a_2
@@ -151,7 +162,7 @@ def getKineticTensor() -> np.ndarray:
 
     K /= K_POINTS.shape[0]
 
-    return tc.tensor(K, dtype=tc.cfloat, requires_grad=False)
+    return tc.tensor(K, dtype=tc.complex64, requires_grad=False)
 
 
 # Calculate potential tensor
@@ -159,52 +170,149 @@ def getKineticTensor() -> np.ndarray:
 
 def getPotentialTensor() -> np.ndarray:
 
-    V = np.zeros((TOTAL_SIZE, TOTAL_SIZE, TOTAL_SIZE), dtype=np.cfloat)
+    V = np.zeros((TOTAL_SIZE, TOTAL_SIZE, DOUBLES_SIZE), dtype=np.complex64)
 
-    # Seperate the potential in chunks and process seperately
+    convergence_data = []
 
-    for chunk in range(TOTAL_SIZE):
+    # Calculate all available momentum values
+    indices_G = np.indices((TOTAL_SIZE, ))
 
-        print(f"Calculating potential chunk {chunk}...")
+    band_G = np.floor(np.remainder(indices_G, 4) / 2)
 
-        V_chunk = np.ones((1, TOTAL_SIZE, TOTAL_SIZE), dtype=np.cfloat)
-        indices = np.indices((1, TOTAL_SIZE, TOTAL_SIZE))
-        indices[0] += chunk
+    kx_G, ky_G = getMomentum(indices_G)
+    layer_G = getLayer(indices_G)
+
+    ky_G += 4 * np.pi * np.sin(ANGLE * (2 * layer_G - 1) / 2) / 3
+
+    kx_G *= 2.0 * band_G - 1.0
+    ky_G *= 2.0 * band_G - 1.0
+
+    # Find matching and unique permutations
+    kx_G_calculated = []
+    ky_G_calculated = []
+
+    for index_G in range(TOTAL_SIZE):
+
+        print(f"Evaluating momentum index {index_G}...")
+
+        # Check if calculation has been already done
+        if kx_G[0, index_G] in kx_G_calculated and ky_G[0, index_G] in ky_G_calculated:
+            continue
+
+        kx_G_calculated.append(kx_G[0, index_G])
+        ky_G_calculated.append(ky_G[0, index_G])
+
+        # Find matching permutations
+        permutations = np.ones((TOTAL_SIZE, TOTAL_SIZE))
+        indices = np.indices((TOTAL_SIZE, TOTAL_SIZE))
 
         band_p = np.floor(np.remainder(indices[0], 4) / 2)
         band_q = np.floor(np.remainder(indices[1], 4) / 2)
 
-        spin_p = np.remainder(indices[0], 2)
-        spin_q = np.remainder(indices[0], 2)
-
         kx_p, ky_p = getMomentum(indices[0])
         kx_q, ky_q = getMomentum(indices[1])
-        kx_G, ky_G = getMomentum(indices[2])
 
         layer_p = getLayer(indices[0])
         layer_q = getLayer(indices[1])
-        layer_G = getLayer(indices[2])
 
         ky_p += 4 * np.pi * np.sin(ANGLE * (2 * layer_p - 1) / 2) / 3
         ky_q += 4 * np.pi * np.sin(ANGLE * (2 * layer_q - 1) / 2) / 3
-        ky_G += 4 * np.pi * np.sin(ANGLE * (2 * layer_G - 1) / 2) / 3
 
-        V_chunk *= kx_p - kx_q == kx_G
-        V_chunk *= ky_p - ky_q == ky_G
+        kx_p *= 2.0 * band_p - 1.0
+        ky_p *= 2.0 * band_p - 1.0
+        kx_q *= 2.0 * band_q - 1.0
+        ky_q *= 2.0 * band_q - 1.0
 
-        V_chunk *= np.sqrt(momentumPotential(kx_G, ky_G, band_p, band_q,
-                                             spin_p, spin_q) / (2 * K_POINTS.shape[0] ** 6))
+        permutations *= kx_p + kx_q == kx_G[0, index_G]
+        permutations *= ky_p + ky_q == ky_G[0, index_G]
 
-        V[chunk, :, :] = V_chunk
+        size = int(np.sum(permutations))
 
-    return tc.tensor(V, dtype=tc.cfloat, requires_grad=False)
+        # None found
+        if size == 0.0:
+            continue
+
+        # Do singular value decomposition
+        indices_x, indices_y = np.nonzero(permutations)
+        M_xy = np.ones((size, size), dtype=np.complex64)
+
+        indices = np.indices((size, size))
+
+        indices_i = indices_x[indices[0]]
+        indices_j = indices_y[indices[0]]
+        indices_k = indices_x[indices[1]]
+        indices_l = indices_y[indices[1]]
+
+        band_i = np.floor(np.remainder(indices_i, 4) / 2)
+        band_j = np.floor(np.remainder(indices_j, 4) / 2)
+        band_k = np.floor(np.remainder(indices_k, 4) / 2)
+        band_l = np.floor(np.remainder(indices_l, 4) / 2)
+
+        spin_i = np.remainder(indices_i, 2, dtype=np.float32)
+        spin_j = np.remainder(indices_j, 2, dtype=np.float32)
+        spin_k = np.remainder(indices_k, 2, dtype=np.float32)
+        spin_l = np.remainder(indices_l, 2, dtype=np.float32)
+
+        spin_i += np.abs(band_i - 1.0) * (1.0 - 2.0 * spin_i)
+        spin_j += np.abs(band_j - 1.0) * (1.0 - 2.0 * spin_j)
+        spin_k += np.abs(band_k - 1.0) * (1.0 - 2.0 * spin_k)
+        spin_l += np.abs(band_l - 1.0) * (1.0 - 2.0 * spin_l)
+
+        kx_i, ky_i = getMomentum(indices_i)
+        kx_l, ky_l = getMomentum(indices_l)
+
+        layer_i = getLayer(indices_i)
+        layer_l = getLayer(indices_l)
+
+        ky_i += 4 * np.pi * np.sin(ANGLE * (2 * layer_i - 1) / 2) / 3
+        ky_l += 4 * np.pi * np.sin(ANGLE * (2 * layer_l - 1) / 2) / 3
+
+        kx_i *= 2.0 * band_i - 1.0
+        ky_i *= 2.0 * band_i - 1.0
+        kx_l *= 2.0 * band_l - 1.0
+        ky_l *= 2.0 * band_l - 1.0
+
+        # Add spin conservation and potential values
+        M_xy *= spin_i == spin_k
+        M_xy *= spin_j == spin_l
+
+        M_xy *= band_i == band_k
+        M_xy *= band_j == band_l
+
+        M_xy *= momentumPotential(kx_i, ky_i, kx_l,
+                                  ky_l, spin_i, spin_l, band_i, band_l, size)
+
+        # Select largest singular values
+        eigenvalues, eigenvectors = np.linalg.eig(M_xy)
+
+        singular_values = DOUBLES_SIZE
+
+        if len(eigenvalues) < DOUBLES_SIZE:
+            singular_values = len(eigenvalues)
+
+        convergence_data.append(np.sort(np.append(np.abs(eigenvalues)[
+                                0:singular_values],  np.zeros(DOUBLES_SIZE - singular_values))))
+
+        largest_indices = np.abs(eigenvalues).argsort()[:DOUBLES_SIZE]
+
+        V[indices_i, indices_j, 0:singular_values] = np.multiply(
+            eigenvectors[:, largest_indices], np.sqrt(eigenvalues[largest_indices], dtype=np.complex64))
+
+    # Save singular values
+    np.savetxt("Compression Singular Values.csv",
+               np.array(convergence_data), delimiter=', ')
+
+    V /= np.sqrt(2 * (CELLS.shape[0] *
+                 (HARMONICS.shape[0] + 1) * K_POINTS.shape[0]) ** 3)
+
+    return tc.tensor(V, dtype=tc.complex64, requires_grad=False)
 
 
 # Map number operator signs
 
 
 def getNumberSigns():
-    L = np.zeros((TOTAL_SIZE, ), dtype=np.cfloat)
+    L = np.zeros((TOTAL_SIZE, ), dtype=np.complex64)
     indices = np.indices((TOTAL_SIZE, ))
 
     band_p = np.floor(np.remainder(indices[0], 4) / 2)
@@ -212,7 +320,7 @@ def getNumberSigns():
     L -= band_p == 0.0
     L += band_p == 1.0
 
-    return tc.tensor(L, dtype=tc.cfloat, requires_grad=False)
+    return tc.tensor(L, dtype=tc.complex64, requires_grad=False)
 
 
 # ECCSD energy equation
@@ -465,46 +573,19 @@ def processDoubles(tensor):
 # Create initial amplitude tensors
 
 def getInitiators():
-    I1 = np.ones((TOTAL_SIZE, TOTAL_SIZE), dtype=np.cfloat)
+    I1 = np.ones((TOTAL_SIZE, TOTAL_SIZE), dtype=np.complex64)
     indices = np.indices((TOTAL_SIZE, TOTAL_SIZE))
 
     I1 *= indices[0] < indices[1]
     I1 *= 1e-2 * 2.0
 
-    I2 = np.ones((TOTAL_SIZE, TOTAL_SIZE, DOUBLES_SIZE), dtype=np.cfloat)
+    I2 = np.ones((TOTAL_SIZE, TOTAL_SIZE, DOUBLES_SIZE), dtype=np.complex64)
     indices = np.indices((TOTAL_SIZE, TOTAL_SIZE, DOUBLES_SIZE))
 
     I2 *= indices[0] < indices[1]
     I2 *= 1e-4 * 2.0
 
     return I1, I2
-
-# Anti-symmetrize and compress potential tensor
-
-
-def processPotential(V_raw):
-
-    # Do singular value decomposition
-    V_uncompressed = (einsum('ijk->ijk', V_raw) - einsum('ijk->jik', V_raw))/2
-
-    G = einsum('abi,abj->ij', tc.conj_physical(V_uncompressed), V_uncompressed)
-    eigenvalues, eigenvectors = tc.linalg.eig(G)
-
-    # Save singular values
-    np.savetxt("Compression Singular Values.csv",
-               tc.abs(eigenvalues).cpu().numpy(), delimiter=', ')
-
-    # Select largest singular values and eigenvectors
-    largest_indices = tc.topk(tc.abs(eigenvalues), DOUBLES_SIZE)[1].tolist()
-
-    U = eigenvectors[:, largest_indices]
-
-    # Build compressed tensor
-    V_compressed = tc.einsum(
-        'ab,ija->ijb', tc.conj_physical(U), V_uncompressed)
-
-    # Retain anti-symmetry
-    return (einsum('ijk->ijk', V_compressed) - einsum('ijk->jik', V_compressed))/2
 
 
 if __name__ == "__main__":
@@ -514,18 +595,15 @@ if __name__ == "__main__":
     # Build or load the potential, kinetic tensors and number operator sign vector
 
     if os.path.exists('V.bin'):
-        V_raw = pickle.load(open('V.bin', 'rb'))
+        V = pickle.load(open('V.bin', 'rb'))
     else:
-        V_raw = getPotentialTensor()
+        V = processDoubles(getPotentialTensor())
 
-        pickle.dump(V_raw, open('V.bin', 'wb'),
+        pickle.dump(V, open('V.bin', 'wb'),
                     protocol=pickle.HIGHEST_PROTOCOL)
 
-    V = processPotential(V_raw)
     K = getKineticTensor()
     L = getNumberSigns()
-
-    del V_raw
 
     # Allocate the amplitudes
 
@@ -539,10 +617,10 @@ if __name__ == "__main__":
     else:
         I1, I2 = getInitiators()
 
-        T1 = tc.tensor(I1, dtype=tc.cfloat, requires_grad=True)
-        X1 = tc.tensor(I1, dtype=tc.cfloat, requires_grad=True)
-        T2 = tc.tensor(I2, dtype=tc.cfloat, requires_grad=True)
-        X2 = tc.tensor(I2, dtype=tc.cfloat, requires_grad=True)
+        T1 = tc.tensor(I1, dtype=tc.complex64, requires_grad=True)
+        X1 = tc.tensor(I1, dtype=tc.complex64, requires_grad=True)
+        T2 = tc.tensor(I2, dtype=tc.complex64, requires_grad=True)
+        X2 = tc.tensor(I2, dtype=tc.complex64, requires_grad=True)
 
         del I1, I2
 
@@ -571,7 +649,7 @@ if __name__ == "__main__":
 
     print("Running simulation...")
 
-    # tc.cuda.empty_cache()
+    tc.cuda.empty_cache()
 
     if os.path.exists('convergence.bin'):
         convergence_data, previous_energy, loop = pickle.load(
@@ -594,7 +672,7 @@ if __name__ == "__main__":
             variable.backward()
             optimizer.step()
 
-            # tc.cuda.empty_cache()
+            tc.cuda.empty_cache()
 
             loop += 1
 
@@ -656,21 +734,27 @@ if __name__ == "__main__":
                     ky_b += 4 * np.pi * \
                         np.sin(ANGLE * (2 * layer_b - 1) / 2) / 3
 
-                    if spin_a == 1.0 and spin_b == 0.0 and kx_b == - kx_a and ky_b == - ky_a:
+                    spin_a += np.abs(band_a - 1.0) * (1.0 - 2.0 * spin_a)
+                    spin_b += np.abs(band_b - 1.0) * (1.0 - 2.0 * spin_b)
+
+                    kx_a *= 2.0 * band_a - 1.0
+                    ky_a *= 2.0 * band_a - 1.0
+                    kx_b *= 2.0 * band_b - 1.0
+                    ky_b *= 2.0 * band_b - 1.0
+
+                    if spin_a != spin_b and kx_b == -kx_a and ky_b == -ky_a:
 
                         value = eccsd_superconducting_gap(
                             X1_skew, T2_skew, X2_skew, a, b)
 
-                        # Add 12-fold symmetric values
-                        for angle in range(0, 360, 30):
-                            angle *= np.pi / 180
+                        order_values.append([kx_a, ky_a, value.item()])
 
-                            order_values.append(
-                                [kx_a*np.cos(angle) - ky_a*np.sin(angle), kx_a*np.sin(angle) + ky_a*np.cos(angle), value.item()])
+                        tc.cuda.empty_cache()
 
-                        # tc.cuda.empty_cache()
+                        print(
+                            f"Order parameter calculation progress is {a}, {b}!")
 
-                        print(f"Progress is {a}, {b}!")
+            order_values = np.array(order_values)
 
             # Calculate superconducting gaps
             gap_data = []
@@ -681,29 +765,46 @@ if __name__ == "__main__":
                     u_x = n_x / N_GAPS
                     u_y = n_y / N_GAPS
 
-                    if u_x >= u_y:
+                    if u_x < u_y:
                         k = b_1 * u_x + b_2 * u_y
+
+                        order_parameter = order_values[:, 2]
+                        kx = order_values[:, 0]
+                        ky = order_values[:, 1]
 
                         gap = 0.0
 
-                        for i in range(len(order_values)):
+                        # Add 12-fold symmetric values
+                        for angle in range(0, 360, 60):
+                            angle *= np.pi / 180
 
-                            kx_i, ky_i, order_parameter = order_values[i]
+                            qx = k[0] * np.cos(angle) - k[1] * np.sin(angle)
+                            qy = k[0] * np.sin(angle) + k[1] * np.cos(angle)
 
-                            q = np.sqrt((kx_i - k[0]) **
-                                        2 + (ky_i - k[1]) ** 2)
+                            gap += np.sum(momentumPotential(kx, ky, qx, qy, 1.0, 0.0,
+                                          1.0, 1.0, order_values.shape[0]) * order_parameter)
 
-                            if q == 0.0:
-                                gap -= 0.0062 * order_parameter
-                            else:
-                                gap -= 0.27 * 2 * np.pi * np.nan_to_num(np.tanh(162 * q) / q) * (
-                                    8 * np.sin(ANGLE / 2) ** 2) / np.sqrt(3) * order_parameter
+                            qx = -k[0] * np.cos(angle) - k[1] * np.sin(angle)
+                            qy = -k[0] * np.sin(angle) + k[1] * np.cos(angle)
+
+                            gap += np.sum(momentumPotential(kx, ky, qx, qy, 1.0, 0.0,
+                                          1.0, 1.0, order_values.shape[0]) * order_parameter)
+
+                        gap /= 12 * \
+                            CELLS.shape[0] * (HARMONICS.shape[0] +
+                                              1) * K_POINTS.shape[0]
+
+                        k[0] = b_1[0] - k[0]
+                        k[1] = b_2[1] - k[1]
 
                         gap_data.append(
                             [np.real(k[0]), np.real(k[1]), np.real(gap)])
 
+                        print(f"Gap calculation progress is {n_x}, {n_y}!")
+
             # Save data
-            np.savetxt("Superconducting Gaps.csv", np.array(gap_data), delimiter=', ')
+            np.savetxt("Superconducting Gaps.csv",
+                       np.array(gap_data), delimiter=', ')
 
         print("Calculating excited states...")
 
@@ -714,7 +815,7 @@ if __name__ == "__main__":
             band_data, matrix, point, index_a, a = pickle.load(
                 open('excitations.bin', 'rb'))
         else:
-            matrix = np.zeros((size, size), dtype=np.cfloat)
+            matrix = np.zeros((size, size), dtype=np.complex64)
             band_data = []
             index_a = -1
             point = 1
@@ -744,9 +845,10 @@ if __name__ == "__main__":
                     matrix[index_a, index_b] = eccsd_excitation_energy(
                         K, V, T1_skew, X1_skew, T2_skew, X2_skew, a, b).item()
 
-                    # tc.cuda.empty_cache()
+                    tc.cuda.empty_cache()
 
-                    print(f"Progress is {point}, {index_a}, {index_b}!")
+                    print(
+                        f"Spectra calculation progress is {point}, {index_a}, {index_b}!")
 
                 a += 1
 
@@ -759,7 +861,7 @@ if __name__ == "__main__":
             band_data.append([K_POINTS[point][0], K_POINTS[point][1], np.real(data[0]), np.real(
                 data[1]), np.real(data[2]), np.real(data[3]), np.real(data[4]), np.real(data[5])])
 
-            matrix = np.zeros((size, size), dtype=np.cfloat)
+            matrix = np.zeros((size, size), dtype=np.complex64)
             index_a = -1
             a = 0
 
