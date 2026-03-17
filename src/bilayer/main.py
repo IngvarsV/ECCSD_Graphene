@@ -348,9 +348,9 @@ def eccsd_energy(K, V, T1, X1, T2, X2):
                          V_conj, V, T2, T2, X2, X2) / 12.0
 
     result += checkpoint(einsum, 'mna,ija,klc,mnc,ik,jl',
-                         V_conj, V, T2, T2, X1, X1) / 2.0
+                         V, V_conj, T2, T2, X1, X1) / 2.0
     result -= checkpoint(einsum, 'mna,ija,klc,mnc,ijc,klc',
-                         V_conj, V, T2, T2, X2, X2) / 4.0
+                         V, V_conj, T2, T2, X2, X2) / 4.0
 
     result -= checkpoint(einsum, 'im,ija,kla,jkb,lmb', K, X2, X2, T2, T2) / 3.0
     result += checkpoint(einsum, 'im,ija,kla,jmb,klb',
@@ -358,25 +358,25 @@ def eccsd_energy(K, V, T1, X1, T2, X2):
 
     result += 2.0 * \
         checkpoint(einsum, 'opa,ija,lmb,npb,ko,ik,jlc,nmc',
-                   V_conj, V, T2, T2, T1, X1, X2, X2) / 3.0
+                   V, V_conj, T2, T2, T1, X1, X2, X2) / 3.0
     result -= checkpoint(einsum, 'opa,ija,lmb,npb,ko,ik,jnc,lmc',
-                         V_conj, V, T2, T2, T1, X1, X2, X2) / 3.0
+                         V, V_conj, T2, T2, T1, X1, X2, X2) / 3.0
     result -= 2.0 * \
         checkpoint(einsum, 'opa,ija,lmb,npb,ko,im,jnc,klc',
-                   V_conj, V, T2, T2, T1, X1, X2, X2)
+                   V, V_conj, T2, T2, T1, X1, X2, X2)
     result -= 2.0 * \
         checkpoint(einsum, 'opa,ija,lmb,npb,ko,im,jlc,knc',
-                   V_conj, V, T2, T2, T1, X1, X2, X2)
+                   V, V_conj, T2, T2, T1, X1, X2, X2)
     result -= checkpoint(einsum, 'opa,ija,lmb,npb,ko,im,jkc,lnc',
-                         V_conj, V, T2, T2, T1, X1, X2, X2)
+                         V, V_conj, T2, T2, T1, X1, X2, X2)
     result -= checkpoint(einsum, 'opa,ija,lmb,npb,ko,kn,ijc,lmc',
-                         V_conj, V, T2, T2, T1, X1, X2, X2) / 2.0
+                         V, V_conj, T2, T2, T1, X1, X2, X2) / 2.0
     result -= checkpoint(einsum, 'opa,ija,lmb,npb,ko,ij,klc,mnc',
-                         V_conj, V, T2, T2, T1, X1, X2, X2) / 3.0
+                         V, V_conj, T2, T2, T1, X1, X2, X2) / 3.0
     result += checkpoint(einsum, 'opa,ija,lmb,npb,ko,ij,knc,lmc',
-                         V_conj, V, T2, T2, T1, X1, X2, X2) / 6.0
+                         V, V_conj, T2, T2, T1, X1, X2, X2) / 6.0
     result -= checkpoint(einsum, 'opa,ija,lmb,npb,ko,il,jm,kn',
-                         V_conj, V, T2, T2, T1, X1, X1, X1)
+                         V, V_conj, T2, T2, T1, X1, X1, X1)
 
     result += checkpoint(einsum, 'ija,rsa,nob,psb,klc,mrc,ijd,kld,mne,ope',
                          V_conj, V, T2, T2, T2, T2, X2, X2, X2, X2) / 6.0
@@ -805,6 +805,8 @@ if __name__ == "__main__":
             # Save data
             np.savetxt("Superconducting Gaps.csv",
                        np.array(gap_data), delimiter=', ')
+
+        exit(0)
 
         print("Calculating excited states...")
 
