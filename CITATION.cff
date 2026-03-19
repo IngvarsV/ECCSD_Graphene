@@ -8,7 +8,7 @@ authors:
     given-names: Niels Rene
     orcid: https://orcid.org/0000-0002-2061-5534
 title: "Extended Coupled Cluster approach to Twisted Graphene Layers"
-version: 1.1
-date-released: 2026-03-11
+version: 1.2
+date-released: 2026-03-19
 repository-code: "https://github.com/IngvarsV/ECCSD-Graphene"
 license: CC-BY-NC-SA-4.0
